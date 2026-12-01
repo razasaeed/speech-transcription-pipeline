@@ -7,15 +7,19 @@ from pathlib import Path
 
 import av
 import numpy as np
-from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from faster_whisper import WhisperModel
+from faster_whisper.vad import get_vad_model
 
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024
 MAX_AUDIO_SECONDS = int(os.getenv("MAX_AUDIO_MINUTES", "60")) * 60
 CHUNK_SECONDS = int(os.getenv("AUDIO_CHUNK_SECONDS", "300"))
 MAX_CONCURRENT_TRANSCRIPTIONS = int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "1"))
+QUEUE_TIMEOUT_SECONDS = int(os.getenv("QUEUE_TIMEOUT_SECONDS", "300"))
 CHUNK_SIZE = 1024 * 1024
+MULTIPART_OVERHEAD_BYTES = 64 * 1024
 ALLOWED_EXTENSIONS = {".wav", ".mp3"}
 SAMPLE_RATE = 16000
 CUT_SEARCH_SECONDS = 5
@@ -38,7 +42,12 @@ def get_model() -> WhisperModel:
     global _model
     with _model_lock:
         if _model is None:
-            _model = WhisperModel(WHISPER_MODEL, device=WHISPER_DEVICE, compute_type=WHISPER_COMPUTE_TYPE)
+            _model = WhisperModel(
+                WHISPER_MODEL,
+                device=WHISPER_DEVICE,
+                compute_type=WHISPER_COMPUTE_TYPE,
+                num_workers=MAX_CONCURRENT_TRANSCRIPTIONS,
+            )
         return _model
 
 
@@ -57,10 +66,7 @@ async def save_upload(file: UploadFile, dest: Path) -> int:
         while chunk := await file.read(CHUNK_SIZE):
             size += len(chunk)
             if size > MAX_UPLOAD_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.",
-                )
+                raise upload_too_large_error()
             out.write(chunk)
     return size
 
@@ -88,6 +94,10 @@ async def store_validated_upload(file: UploadFile) -> tuple[Path, int]:
         raise
 
 
+def upload_too_large_error() -> HTTPException:
+    return HTTPException(status_code=413, detail=f"File exceeds the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit.")
+
+
 def too_long_error() -> HTTPException:
     return HTTPException(
         status_code=413,
@@ -95,39 +105,57 @@ def too_long_error() -> HTTPException:
     )
 
 
-def probe_duration(path: Path) -> float | None:
-    """Duration from container metadata; cheap but can be missing or approximate (e.g. VBR MP3)."""
-    try:
-        with av.open(str(path), metadata_errors="ignore") as container:
-            return container.duration / av.time_base if container.duration else None
-    except av.error.FFmpegError:
-        return None
-
-
 def decode_samples(path: Path):
     """Stream-decode audio as 16 kHz mono float32 arrays, one decoded frame at a time."""
-    resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
-    with av.open(str(path), metadata_errors="ignore") as container:
-        for packet in container.demux(audio=0):
-            try:
-                frames = packet.decode()
-            except av.error.InvalidDataError:
-                continue
-            for frame in frames:
-                for out in resampler.resample(frame):
-                    yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
-    for out in resampler.resample(None):
-        yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
+    try:
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+        with av.open(str(path), metadata_errors="ignore") as container:
+            for packet in container.demux(audio=0):
+                try:
+                    frames = packet.decode()
+                except av.error.InvalidDataError:
+                    continue
+                for frame in frames:
+                    for out in resampler.resample(frame):
+                        yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
+        for out in resampler.resample(None):
+            yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
+    except Exception:
+        raise HTTPException(status_code=422, detail="Audio could not be decoded. The file may be corrupt.")
+
+
+def check_duration(path: Path) -> None:
+    """Count decoded samples, stopping at the limit.
+
+    Container metadata is not trusted: a VBR MP3 without a Xing header can report several times its real
+    duration. Decoding is hundreds of times faster than real time, so this pass is cheap next to transcription.
+    """
+    max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE
+    total = 0
+    for samples in decode_samples(path):
+        total += len(samples)
+        if total > max_samples:
+            raise too_long_error()
+    if total == 0:
+        raise HTTPException(status_code=422, detail="Audio contains no samples.")
 
 
 def quiet_cut_point(samples: np.ndarray) -> int:
-    """Index in the middle of the latest quietest 100 ms window within the last few seconds."""
-    window = SAMPLE_RATE // 10
+    """Index in the middle of the longest non-speech stretch within the last few seconds.
+
+    Uses the Silero VAD bundled with faster-whisper, which finds pauses far more reliably than signal energy
+    when there is background noise.
+    """
+    window = 512  # Silero scores 32 ms windows
     search = samples[-CUT_SEARCH_SECONDS * SAMPLE_RATE:]
     search = search[len(search) % window:]
-    energy = (search.reshape(-1, window) ** 2).mean(axis=1)
-    quietest = len(energy) - 1 - int(energy[::-1].argmin())
-    return len(samples) - len(search) + quietest * window + window // 2
+    speech_prob = get_vad_model()(search.copy()).reshape(-1)  # The model writes into its input array.
+    quiet = speech_prob <= max(0.3, speech_prob.min())
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], quiet.astype(np.int8), [0]])))
+    starts, ends = edges[::2], edges[1::2]
+    longest = int(np.argmax(ends - starts))
+    middle = (starts[longest] + ends[longest]) // 2
+    return len(samples) - len(search) + middle * window
 
 
 def iter_audio_chunks(path: Path):
@@ -136,31 +164,21 @@ def iter_audio_chunks(path: Path):
     Chunks are contiguous and cut at a quiet point, so no audio is dropped or repeated.
     """
     chunk_samples = CHUNK_SECONDS * SAMPLE_RATE
-    max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE
     pending, pending_len, offset = [], 0, 0
-    try:
-        for samples in decode_samples(path):
-            pending.append(samples)
-            pending_len += len(samples)
-            if offset + pending_len > max_samples:
-                raise too_long_error()
-            if pending_len >= chunk_samples:
-                buffer = np.concatenate(pending)
-                cut = quiet_cut_point(buffer[:chunk_samples])
-                yield offset, buffer[:cut]
-                pending, pending_len, offset = [buffer[cut:]], len(buffer) - cut, offset + cut
-    except HTTPException:
-        raise
-    except Exception:
-        raise HTTPException(status_code=422, detail="Audio could not be decoded. The file may be corrupt.")
+    for samples in decode_samples(path):
+        pending.append(samples)
+        pending_len += len(samples)
+        if pending_len >= chunk_samples:
+            buffer = np.concatenate(pending)
+            cut = quiet_cut_point(buffer[:chunk_samples])
+            yield offset, buffer[:cut]
+            pending, pending_len, offset = [buffer[cut:]], len(buffer) - cut, offset + cut
     if pending_len:
         yield offset, np.concatenate(pending)
 
 
 def transcribe_file(path: Path) -> dict:
-    duration = probe_duration(path)
-    if duration and duration > MAX_AUDIO_SECONDS:
-        raise too_long_error()
+    check_duration(path)
 
     try:
         model = get_model()
@@ -169,22 +187,25 @@ def transcribe_file(path: Path) -> dict:
         raise HTTPException(status_code=500, detail="Transcription failed.")
 
     segments = []
-    language = probability = last_info = None
+    language = probability = None
     total_samples = 0
     for offset, samples in iter_audio_chunks(path):
         chunk_start = offset / SAMPLE_RATE
         chunk_end = (offset + len(samples)) / SAMPLE_RATE
         try:
-            # Once a language is detected, reuse it so later chunks stay consistent.
-            chunk_segments, info = model.transcribe(samples, language=language, vad_filter=WHISPER_VAD)
+            # Reusing the detected language keeps later chunks consistent. Word timestamps give accurate
+            # segment boundaries; with VAD alone a segment after a pause starts where the previous one ended.
+            chunk_segments, info = model.transcribe(
+                samples, language=language, vad_filter=WHISPER_VAD, word_timestamps=True
+            )
             chunk_segments = list(chunk_segments)  # Consuming the generator runs the inference.
         except Exception:
             logger.exception("Transcription failed")
             raise HTTPException(status_code=500, detail="Transcription failed.")
 
+        # Without any speech the detected language is only a guess, so it is not reported.
         if language is None and chunk_segments:
             language, probability = info.language, info.language_probability
-        last_info = info
         total_samples = offset + len(samples)
 
         for s in chunk_segments:
@@ -193,18 +214,32 @@ def transcribe_file(path: Path) -> dict:
             end = min(max(chunk_start + s.end, start), chunk_end)
             segments.append({"start": start, "end": end, "text": s.text.strip()})
 
-    if last_info is None:
-        raise HTTPException(status_code=422, detail="Audio contains no samples.")
-    if language is None:
-        language, probability = last_info.language, last_info.language_probability
-
     return {
         "language": language,
-        "language_probability": round(probability, 3),
+        "language_probability": round(probability, 3) if probability is not None else None,
         "duration": round(total_samples / SAMPLE_RATE, 2),
         "text": " ".join(s["text"] for s in segments if s["text"]),
         "segments": [{**s, "start": round(s["start"], 2), "end": round(s["end"], 2)} for s in segments],
     }
+
+
+async def client_disconnected(request: Request) -> bool:
+    # Request.is_disconnected() polls without yielding, so it misses a close uvicorn has not read yet.
+    try:
+        message = await asyncio.wait_for(request.receive(), timeout=0.1)
+    except TimeoutError:
+        return False
+    return message["type"] == "http.disconnect"
+
+
+@app.middleware("http")
+async def reject_oversized_requests(request: Request, call_next):
+    # The multipart body is spooled to disk before the endpoint runs, so reject declared oversizes up front.
+    content_length = request.headers.get("content-length", "")
+    if content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES:
+        error = upload_too_large_error()
+        return JSONResponse(status_code=error.status_code, content={"detail": error.detail})
+    return await call_next(request)
 
 
 @app.get("/health")
@@ -222,10 +257,19 @@ async def upload_audio(file: UploadFile):
 
 
 @app.post("/transcribe")
-async def transcribe(file: UploadFile):
+async def transcribe(request: Request, file: UploadFile):
     tmp_path, _ = await store_validated_upload(file)
     try:
-        async with _transcription_slots:
+        try:
+            await asyncio.wait_for(_transcription_slots.acquire(), QUEUE_TIMEOUT_SECONDS)
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail="Server is busy. Please retry later.")
+        try:
+            if await client_disconnected(request):
+                logger.warning("Client disconnected while queued; skipping transcription")
+                raise HTTPException(status_code=499, detail="Client disconnected.")
             return await run_in_threadpool(transcribe_file, tmp_path)
+        finally:
+            _transcription_slots.release()
     finally:
         tmp_path.unlink(missing_ok=True)
