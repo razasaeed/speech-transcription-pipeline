@@ -1,26 +1,37 @@
+import asyncio
 import logging
 import os
 import tempfile
 import threading
 from pathlib import Path
 
+import av
+import numpy as np
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from faster_whisper import WhisperModel, decode_audio
+from faster_whisper import WhisperModel
 
-MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "25")) * 1024 * 1024
+MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_MB", "200")) * 1024 * 1024
+MAX_AUDIO_SECONDS = int(os.getenv("MAX_AUDIO_MINUTES", "60")) * 60
+CHUNK_SECONDS = int(os.getenv("AUDIO_CHUNK_SECONDS", "300"))
+MAX_CONCURRENT_TRANSCRIPTIONS = int(os.getenv("MAX_CONCURRENT_TRANSCRIPTIONS", "1"))
 CHUNK_SIZE = 1024 * 1024
 ALLOWED_EXTENSIONS = {".wav", ".mp3"}
+SAMPLE_RATE = 16000
+CUT_SEARCH_SECONDS = 5
 
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "base")
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "cpu")
 WHISPER_COMPUTE_TYPE = os.getenv("WHISPER_COMPUTE_TYPE", "int8")
+WHISPER_VAD = os.getenv("WHISPER_VAD", "true").lower() == "true"
 
 logger = logging.getLogger(__name__)
 app = FastAPI(title="Speech Transcription Pipeline")
 
 _model = None
 _model_lock = threading.Lock()
+# CPU inference is compute-bound, so extra requests wait here instead of competing for cores and memory.
+_transcription_slots = asyncio.Semaphore(MAX_CONCURRENT_TRANSCRIPTIONS)
 
 
 def get_model() -> WhisperModel:
@@ -77,29 +88,122 @@ async def store_validated_upload(file: UploadFile) -> tuple[Path, int]:
         raise
 
 
-def transcribe_file(path: Path) -> dict:
+def too_long_error() -> HTTPException:
+    return HTTPException(
+        status_code=413,
+        detail=f"Audio is longer than the {MAX_AUDIO_SECONDS // 60} minute limit.",
+    )
+
+
+def probe_duration(path: Path) -> float | None:
+    """Duration from container metadata; cheap but can be missing or approximate (e.g. VBR MP3)."""
     try:
-        audio = decode_audio(str(path))
+        with av.open(str(path), metadata_errors="ignore") as container:
+            return container.duration / av.time_base if container.duration else None
+    except av.error.FFmpegError:
+        return None
+
+
+def decode_samples(path: Path):
+    """Stream-decode audio as 16 kHz mono float32 arrays, one decoded frame at a time."""
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=SAMPLE_RATE)
+    with av.open(str(path), metadata_errors="ignore") as container:
+        for packet in container.demux(audio=0):
+            try:
+                frames = packet.decode()
+            except av.error.InvalidDataError:
+                continue
+            for frame in frames:
+                for out in resampler.resample(frame):
+                    yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
+    for out in resampler.resample(None):
+        yield out.to_ndarray().reshape(-1).astype(np.float32) / 32768.0
+
+
+def quiet_cut_point(samples: np.ndarray) -> int:
+    """Index in the middle of the latest quietest 100 ms window within the last few seconds."""
+    window = SAMPLE_RATE // 10
+    search = samples[-CUT_SEARCH_SECONDS * SAMPLE_RATE:]
+    search = search[len(search) % window:]
+    energy = (search.reshape(-1, window) ** 2).mean(axis=1)
+    quietest = len(energy) - 1 - int(energy[::-1].argmin())
+    return len(samples) - len(search) + quietest * window + window // 2
+
+
+def iter_audio_chunks(path: Path):
+    """Yield (offset_samples, samples) chunks of about CHUNK_SECONDS so memory stays bounded.
+
+    Chunks are contiguous and cut at a quiet point, so no audio is dropped or repeated.
+    """
+    chunk_samples = CHUNK_SECONDS * SAMPLE_RATE
+    max_samples = MAX_AUDIO_SECONDS * SAMPLE_RATE
+    pending, pending_len, offset = [], 0, 0
+    try:
+        for samples in decode_samples(path):
+            pending.append(samples)
+            pending_len += len(samples)
+            if offset + pending_len > max_samples:
+                raise too_long_error()
+            if pending_len >= chunk_samples:
+                buffer = np.concatenate(pending)
+                cut = quiet_cut_point(buffer[:chunk_samples])
+                yield offset, buffer[:cut]
+                pending, pending_len, offset = [buffer[cut:]], len(buffer) - cut, offset + cut
+    except HTTPException:
+        raise
     except Exception:
         raise HTTPException(status_code=422, detail="Audio could not be decoded. The file may be corrupt.")
-    if audio.size == 0:
-        raise HTTPException(status_code=422, detail="Audio contains no samples.")
+    if pending_len:
+        yield offset, np.concatenate(pending)
+
+
+def transcribe_file(path: Path) -> dict:
+    duration = probe_duration(path)
+    if duration and duration > MAX_AUDIO_SECONDS:
+        raise too_long_error()
 
     try:
         model = get_model()
-        segments, info = model.transcribe(audio)
-        # segments is a lazy generator; consuming it is what runs the transcription.
-        segments = [{"start": round(s.start, 2), "end": round(s.end, 2), "text": s.text.strip()} for s in segments]
     except Exception:
-        logger.exception("Transcription failed")
+        logger.exception("Model failed to load")
         raise HTTPException(status_code=500, detail="Transcription failed.")
 
+    segments = []
+    language = probability = last_info = None
+    total_samples = 0
+    for offset, samples in iter_audio_chunks(path):
+        chunk_start = offset / SAMPLE_RATE
+        chunk_end = (offset + len(samples)) / SAMPLE_RATE
+        try:
+            # Once a language is detected, reuse it so later chunks stay consistent.
+            chunk_segments, info = model.transcribe(samples, language=language, vad_filter=WHISPER_VAD)
+            chunk_segments = list(chunk_segments)  # Consuming the generator runs the inference.
+        except Exception:
+            logger.exception("Transcription failed")
+            raise HTTPException(status_code=500, detail="Transcription failed.")
+
+        if language is None and chunk_segments:
+            language, probability = info.language, info.language_probability
+        last_info = info
+        total_samples = offset + len(samples)
+
+        for s in chunk_segments:
+            previous_end = segments[-1]["end"] if segments else 0.0
+            start = min(max(chunk_start + s.start, previous_end), chunk_end)
+            end = min(max(chunk_start + s.end, start), chunk_end)
+            segments.append({"start": start, "end": end, "text": s.text.strip()})
+
+    if last_info is None:
+        raise HTTPException(status_code=422, detail="Audio contains no samples.")
+    if language is None:
+        language, probability = last_info.language, last_info.language_probability
+
     return {
-        "language": info.language,
-        "language_probability": round(info.language_probability, 3),
-        "duration": round(info.duration, 2),
+        "language": language,
+        "language_probability": round(probability, 3),
+        "duration": round(total_samples / SAMPLE_RATE, 2),
         "text": " ".join(s["text"] for s in segments if s["text"]),
-        "segments": segments,
+        "segments": [{**s, "start": round(s["start"], 2), "end": round(s["end"], 2)} for s in segments],
     }
 
 
@@ -121,6 +225,7 @@ async def upload_audio(file: UploadFile):
 async def transcribe(file: UploadFile):
     tmp_path, _ = await store_validated_upload(file)
     try:
-        return await run_in_threadpool(transcribe_file, tmp_path)
+        async with _transcription_slots:
+            return await run_in_threadpool(transcribe_file, tmp_path)
     finally:
         tmp_path.unlink(missing_ok=True)

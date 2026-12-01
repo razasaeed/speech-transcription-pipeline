@@ -19,7 +19,17 @@ The Whisper model is downloaded from Hugging Face on first use and loaded once p
 | `WHISPER_MODEL` | `base` | Any faster-whisper model size, e.g. `tiny` for quick testing |
 | `WHISPER_DEVICE` | `cpu` | |
 | `WHISPER_COMPUTE_TYPE` | `int8` | |
-| `MAX_UPLOAD_MB` | `25` | Maximum upload size |
+| `WHISPER_VAD` | `true` | Skip silence with faster-whisper's Silero VAD |
+| `MAX_UPLOAD_MB` | `200` | Maximum upload size |
+| `MAX_AUDIO_MINUTES` | `60` | Maximum audio duration |
+| `AUDIO_CHUNK_SECONDS` | `300` | Size of the windows long audio is processed in |
+| `MAX_CONCURRENT_TRANSCRIPTIONS` | `1` | Further requests wait for a free slot |
+
+## Long recordings
+
+Audio is decoded as a stream and transcribed in windows of about `AUDIO_CHUNK_SECONDS`, so memory stays roughly constant instead of growing with the recording length. Each window is cut at the quietest point in its last few seconds to avoid splitting words, and segment timestamps are offset back onto the original timeline. Within a window, faster-whisper's own long-form decoding and VAD are used. The language detected in the first window with speech is reused for the rest of the recording.
+
+Transcription runs in a worker thread, so the event loop stays responsive while a request is processed.
 
 ## Endpoints
 
@@ -44,7 +54,7 @@ curl -X POST localhost:8000/transcribe -F "file=@sample.wav"
 }
 ```
 
-Errors: `400` empty file, `413` file too large, `415` unsupported or mismatched format, `422` audio that cannot be decoded, `500` model failure.
+Errors: `400` empty file, `413` file too large or audio longer than the duration limit, `415` unsupported or mismatched format, `422` audio that cannot be decoded or has no samples, `500` model failure.
 
 ### `POST /upload`
 
