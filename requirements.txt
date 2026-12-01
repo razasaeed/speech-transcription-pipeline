@@ -3,3 +3,4 @@ uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 pytest>=8.0
 httpx>=0.27
+faster-whisper>=1.1
